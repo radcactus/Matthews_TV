@@ -79,11 +79,19 @@ object Tmdb {
     }
 
     /** Recommendations for an IMDb id, mapped back to IMDb ids so addons can serve them. */
-    suspend fun recommendations(key: String, type: String, imdbId: String, limit: Int = 18): List<MetaPreview> {
+    suspend fun recommendations(key: String, type: String, imdbId: String, limit: Int = 60): List<MetaPreview> {
         recCache["$type/$imdbId"]?.let { return it }
         val id = tmdbId(key, type, imdbId) ?: return emptyList()
-        val r = get(key, "/${tmdbType(type)}/$id/recommendations") ?: return emptyList()
-        val results = r.arr("results")?.mapNotNull { it as? JsonObject }.orEmpty().take(limit)
+        // TMDB gives 20 per page: recommendations first, then similar titles to fill up.
+        val base = "/${tmdbType(type)}/$id"
+        val pages = coroutineScope {
+            listOf("$base/recommendations?page=1", "$base/recommendations?page=2", "$base/similar?page=1")
+                .map { async { get(key, it) } }.awaitAll()
+        }
+        val results = pages.filterNotNull()
+            .flatMap { it.arr("results")?.mapNotNull { r -> r as? JsonObject }.orEmpty() }
+            .distinctBy { it.long("id") }
+            .take(limit)
         val metas = coroutineScope {
             results.map { o ->
                 async {
@@ -111,11 +119,15 @@ object Tmdb {
 
     /** Popular, well-reviewed movies tagged with a TMDB keyword (e.g. "christmas"), as IMDb ids. */
     suspend fun moviesWithKeyword(key: String, keyword: String, limit: Int = 30): List<MetaPreview> {
-        keywordCache[keyword]?.let { return it }
+        keywordCache["$keyword/$limit"]?.let { return it }
         val search = get(key, "/search/keyword?query=${android.net.Uri.encode(keyword)}") ?: return emptyList()
-        val kw = (search.arr("results")?.firstOrNull() as? JsonObject)?.long("id") ?: return emptyList()
-        val found = get(key, "/discover/movie?with_keywords=$kw&sort_by=popularity.desc&vote_count.gte=150") ?: return emptyList()
-        val results = found.arr("results")?.mapNotNull { it as? JsonObject }.orEmpty().take(limit)
+        val hits = search.arr("results")?.mapNotNull { it as? JsonObject }.orEmpty()
+        val kw = (hits.firstOrNull { it.str("name").equals(keyword, ignoreCase = true) } ?: hits.firstOrNull())
+            ?.long("id") ?: return emptyList()
+        val path = "/discover/movie?with_keywords=$kw&sort_by=popularity.desc&vote_count.gte=100"
+        val pages = coroutineScope { (1..2).map { pg -> async { get(key, "$path&page=$pg") } }.awaitAll() }
+        val results = pages.filterNotNull().flatMap { it.arr("results")?.mapNotNull { r -> r as? JsonObject }.orEmpty() }
+            .take(limit)
         val metas = coroutineScope {
             results.map { o ->
                 async {
@@ -134,7 +146,7 @@ object Tmdb {
                 }
             }.awaitAll().filterNotNull()
         }
-        if (metas.isNotEmpty()) keywordCache[keyword] = metas
+        if (metas.isNotEmpty()) keywordCache["$keyword/$limit"] = metas
         return metas
     }
 
@@ -171,11 +183,11 @@ object Tmdb {
      * series, returned with IMDb ids so your addons can play them.
      * [query] is the URL query, e.g. "with_genres=878,53&vote_count.gte=500".
      */
-    suspend fun discover(key: String, type: String, query: String, limit: Int = 40): List<MetaPreview> {
+    suspend fun discover(key: String, type: String, query: String, limit: Int = 80): List<MetaPreview> {
         val ck = "$type?$query"
         discoverCache[ck]?.let { return it }
         val path = "/discover/${tmdbType(type)}?$query"
-        val pages = coroutineScope { (1..2).map { pg -> async { get(key, "$path&page=$pg") } }.awaitAll() }
+        val pages = coroutineScope { (1..4).map { pg -> async { get(key, "$path&page=$pg") } }.awaitAll() }
         val results = pages.filterNotNull().flatMap { it.arr("results")?.mapNotNull { r -> r as? JsonObject }.orEmpty() }
             .take(limit)
         val metas = coroutineScope {

@@ -78,6 +78,7 @@ fun DetailScreen(seed: MetaPreview, onOpen: (MetaPreview) -> Unit) {
     val resume = remember(progressMap, library, id) { Repo.resumePoint(id) }
 
     LaunchedEffect(id) {
+        Repo.pullLibrary()      // latest resume point, even if it was set on another TV
         meta = Repo.meta(type, id)
         failed = meta == null
         meta?.let { if (it.episodes.isNotEmpty()) WatchStore.setSeriesTotal(it) }

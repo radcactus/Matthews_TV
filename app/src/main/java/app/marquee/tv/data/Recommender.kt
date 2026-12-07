@@ -107,7 +107,7 @@ object Recommender {
                     }
                     synchronized(picks) { picks += scored }
                     // Extra items so the row still fills after titles shown higher up are removed.
-                    val row = scored.sortedByDescending { it.second }.map { RowItem(it.first) }.take(45)
+                    val row = scored.sortedByDescending { it.second }.map { RowItem(it.first) }.take(80)
                     Repo.putHomeRow(s, HomeRow("genre/$type/$g", "Top $g ${Repo.typeLabel(type).lowercase()} for you", row))
                 }
             }
@@ -125,7 +125,7 @@ object Recommender {
                 movies.getOrNull(i)?.let { add(it) }
                 series.getOrNull(i)?.let { add(it) }
             }
-        }.take(20)
+        }.take(Repo.ROW_SIZE)
         Repo.putHomeRow(Repo.SLOT_PICKS, HomeRow("picks", "Picked for you", blended.map { RowItem(it) }))
     }
 
@@ -150,6 +150,6 @@ object Recommender {
             .map { (_, v) -> v.first() to v.size }               // in both genres ranks higher
             .sortedWith(compareByDescending<Pair<MetaPreview, Int>> { it.second }.thenByDescending { it.first.rating })
             .map { it.first }
-            .take(24)
+            .take(Repo.ROW_SIZE)
     }
 }

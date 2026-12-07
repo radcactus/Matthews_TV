@@ -121,6 +121,10 @@ class VlcPlayerActivity : ComponentActivity() {
     private var scrubDir by mutableIntStateOf(0)
     private var scrubPos by mutableLongStateOf(0L)
     private var scrubJob: Job? = null
+    private var pausedAt = 0L
+    private var lastTickAt = 0L
+    private var stallTries = 0
+    private var recovering by mutableStateOf(false)
     private var resumeAfterScrub = false
     /** Previewing a spot (after holding left/right); OK jumps there, Back cancels. */
     private var previewMode by mutableStateOf(false)
@@ -220,10 +224,36 @@ class VlcPlayerActivity : ComponentActivity() {
             maybeAutoPickSubtitle()
         }
 
+        // Save locally every 15s; send to your Stremio account (and so your
+        // other TVs) every minute.
         saver = lifecycleScope.launch {
+            var tick = 0
             while (isActive) {
                 delay(15_000)
-                save(sync = false)
+                tick++
+                save(sync = tick % 4 == 0)
+            }
+        }
+
+        // Watchdog: if the picture stops moving for 10s while it should be
+        // playing, reconnect at the same spot, then rebuild the player if needed.
+        lifecycleScope.launch {
+            while (isActive) {
+                delay(2_000)
+                val now = android.os.SystemClock.uptimeMillis()
+                val shouldMove = playing && everPlayed && !previewMode && !switching && picker == null
+                if (!shouldMove || lastTickAt == 0L || now - lastTickAt < 10_000) continue
+                stallTries++
+                lastTickAt = now
+                recovering = true
+                when (stallTries) {
+                    1 -> runCatching { mp.setTime(position) }               // fresh connection at the same spot
+                    2 -> restartWithNewSubtitleStyle()                       // whole new player at the same spot
+                    else -> {
+                        stallTries = 0
+                        Toast.makeText(this@VlcPlayerActivity, "The stream stopped responding. Try another link.", Toast.LENGTH_LONG).show()
+                    }
+                }
             }
         }
     }
@@ -296,10 +326,19 @@ class VlcPlayerActivity : ComponentActivity() {
                     applyEqualizer()
                     videoLayout.postDelayed({ refreshSurface() }, 300)
                 }
-                MediaPlayer.Event.Paused, MediaPlayer.Event.Stopped -> { playing = false; buffering = 100f }
+                MediaPlayer.Event.Paused -> {
+                    playing = false
+                    buffering = 100f
+                    pausedAt = android.os.SystemClock.uptimeMillis()
+                    if (!previewMode && !switching) save(sync = true)   // so another TV can pick up here
+                }
+                MediaPlayer.Event.Stopped -> { playing = false; buffering = 100f }
                 MediaPlayer.Event.Vout -> refreshSurface()      // video output (re)created, e.g. HDR switch
                 MediaPlayer.Event.TimeChanged -> {
                     position = e.timeChanged
+                    lastTickAt = android.os.SystemClock.uptimeMillis()
+                    stallTries = 0
+                    recovering = false
                     if (buffering < 100f) buffering = 100f
                     onTick(position)
                 }
@@ -609,7 +648,24 @@ class VlcPlayerActivity : ComponentActivity() {
     // ---- remote control ---------------------------------------------------
 
     private fun togglePlay() {
-        if (mp.isPlaying) mp.pause() else mp.play()
+        if (mp.isPlaying) {
+            mp.pause()
+        } else {
+            resumeAfterPause()
+        }
+    }
+
+    /**
+     * After a pause the streaming server often closes the connection; the
+     * player then plays what it had buffered (about a minute) and freezes.
+     * Re-opening at the same spot after a pause of more than 15s avoids that.
+     */
+    private fun resumeAfterPause() {
+        val pausedFor = if (pausedAt > 0) android.os.SystemClock.uptimeMillis() - pausedAt else 0
+        if (pausedFor > 15_000) runCatching { mp.setTime(position) }
+        pausedAt = 0
+        lastTickAt = android.os.SystemClock.uptimeMillis()
+        mp.play()
     }
 
     private fun startOver() {
@@ -721,7 +777,7 @@ class VlcPlayerActivity : ComponentActivity() {
         scrubSpeed = 0
         previewMode = false
         releasePreviewPlayer()
-        if (resumeAfterScrub) mp.play()
+        if (resumeAfterScrub) resumeAfterPause()
         interaction++
     }
 
@@ -892,9 +948,13 @@ class VlcPlayerActivity : ComponentActivity() {
         Box(Modifier.fillMaxSize().background(Color.Black)) {
             AndroidView(factory = { videoLayout }, modifier = Modifier.fillMaxSize())
 
-            if (buffering < 100f && everPlayed || !everPlayed) {
+            if (buffering < 100f && everPlayed || !everPlayed || recovering) {
                 Text(
-                    if (!everPlayed) "Loading…" else "Buffering ${buffering.toInt()}%",
+                    when {
+                        !everPlayed -> "Loading…"
+                        recovering -> "Reconnecting…"
+                        else -> "Buffering ${buffering.toInt()}%"
+                    },
                     color = Color.White,
                     fontSize = 16.sp,
                     modifier = Modifier
@@ -1347,11 +1407,25 @@ class VlcPlayerActivity : ComponentActivity() {
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 PanelTabs()
+                // One press back to the sound exactly as it comes in the video.
+                val original = eqBass == 0 && eqMid == 0 && eqTreble == 0 && !leveling
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.padding(top = 6.dp)) {
+                    ActionButton(
+                        if (original) "✓  Original audio" else "Original audio",
+                        primary = original,
+                        onClick = {
+                            setEq(0, 0, 0)
+                            if (leveling) changeLeveling(false)
+                        },
+                        modifier = Modifier.focusRequester(first),
+                    )
+                    Text("No equalizer, no leveling: the sound as the video has it.", color = TextFaint, fontSize = 12.sp)
+                }
                 Text("Presets", color = TextDim, fontSize = 13.sp, modifier = Modifier.padding(top = 6.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    EQ_PRESETS.forEachIndexed { i, (name, v) ->
-                        val active = eqBass == v[0] && eqMid == v[1] && eqTreble == v[2]
-                        Pill(name, active, { setEq(v[0], v[1], v[2]) }, if (i == 0) Modifier.focusRequester(first) else Modifier)
+                    EQ_PRESETS.forEach { (name, v) ->
+                        val active = !original && eqBass == v[0] && eqMid == v[1] && eqTreble == v[2]
+                        Pill(name, active, { setEq(v[0], v[1], v[2]) })
                     }
                 }
                 EqRow("Bass (lows)", eqBass) { setEq(it, eqMid, eqTreble) }
@@ -1513,7 +1587,6 @@ class VlcPlayerActivity : ComponentActivity() {
 
         /** Name to (bass, voices, treble) in dB. */
         private val EQ_PRESETS = listOf(
-            "Flat" to intArrayOf(0, 0, 0),
             "Balanced" to intArrayOf(-4, 2, -4),
             "Clear dialogue" to intArrayOf(-6, 4, -2),
             "Night" to intArrayOf(-8, 4, -6),

@@ -53,6 +53,8 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         // Coming back after a while (or on a new day): bring Home up to date.
         Repo.refreshIfStale()
+        // Pick up where another TV left off.
+        Repo.pullLibrary()
     }
 
     override fun onNewIntent(intent: Intent) {

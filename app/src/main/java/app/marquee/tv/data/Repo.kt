@@ -21,6 +21,10 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.putJsonObject
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonPrimitive
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentSkipListMap
@@ -53,6 +57,8 @@ object Repo {
 
     // Slot order on the home screen.
     private const val SLOT_CONTINUE = 0
+    /** Titles per row on Home. */
+    const val ROW_SIZE = 50
     private const val SLOT_LATER = 2
     const val SLOT_HOLIDAY = 5
     const val SLOT_PICKS = 10
@@ -77,6 +83,8 @@ object Repo {
         Tmdb.init(context)
         scope.launch { DeviceCaps.init(context) }     // lists the TV's decoders; slow-ish, off the main thread
         WatchStore.init(context)
+        CloudSync.init()
+        Seasonal.init(context)
         WatchNext.init(context)
         signedIn.value = prefs.authKey != null
         progress.value = prefs.loadProgress()
@@ -153,7 +161,9 @@ object Repo {
                     prefs.addonsJson = raw.toString()
                     addons.value = parseCollection(raw)
                     library.value = StremioApi.library(key).map(::LibItem)
+                    lastPull = System.currentTimeMillis()
                     WatchStore.setStremioWatched(library.value)
+                    CloudSync.pull(library.value)
                 } else {
                     addons.value = listOfNotNull(
                         runCatching { AddonClient.manifest(CINEMETA) }.getOrNull() ?: fallbackCinemeta()
@@ -300,7 +310,8 @@ object Repo {
                 if (row.key == "continue") row.items.forEach { seen += it.meta.id }
                 continue
             }
-            val fresh = row.items.filter { it.meta.id !in seen }
+            // Rows get extra titles so they still have up to 50 after repeats are removed.
+            val fresh = row.items.filter { it.meta.id !in seen }.take(ROW_SIZE)
             if (fresh.size < minOf(5, row.items.size)) continue
             fresh.forEach { seen += it.meta.id }
             rows += row.copy(items = fresh)
@@ -318,10 +329,10 @@ object Repo {
     }
 
     private fun watchLater() =
-        HomeRow("later", "Watch later", WatchStore.laterTitles().take(40).map { RowItem(it) })
+        HomeRow("later", "Watch later", WatchStore.laterTitles().take(ROW_SIZE).map { RowItem(it) })
 
     private fun watchAgain() =
-        HomeRow("watched", "Watch again", WatchStore.watchedTitles().take(40).map { RowItem(it) })
+        HomeRow("watched", "Watch again", WatchStore.watchedTitles().take(ROW_SIZE).map { RowItem(it) })
 
     /** Drops rows in [from, until) left over from a previous refresh. */
     fun clearSlots(from: Int, end: Int) {
@@ -355,7 +366,7 @@ object Repo {
         jobs += launch { runCatching { Seasonal.build() }.onFailure { Log.w(TAG, "seasonal failed", it) } }
         putHomeRow(SLOT_WATCHED, watchAgain())
 
-        val lib = library.value.filter { it.inLibrary }.sortedByDescending { it.mtime }.take(40)
+        val lib = library.value.filter { it.inLibrary }.sortedByDescending { it.mtime }.take(ROW_SIZE)
         putHomeRow(SLOT_LIBRARY, HomeRow("library", "Your library", lib.map { RowItem(it.preview()) }))
         val reveal = launch {
             delay(4_000)
@@ -458,27 +469,102 @@ object Repo {
         }
         putHomeRow(SLOT_CONTINUE, continueWatching())
         WatchNext.update(map[p.id]!!)
-        if (sync) scope.launch { syncToStremio(p, finished) }
+        if (sync) scope.launch { syncToStremio(p, finished, nextVideoId) }
     }
 
-    /** Patches progress onto an existing Stremio library item; never creates new ones. */
-    private suspend fun syncToStremio(p: Progress, finished: Boolean) {
+    /**
+     * A Stremio library entry for a title that isn't in your library, shaped
+     * like the ones Stremio's own apps make when you watch something without
+     * adding it: hidden from the library ("temp"), shown in Continue watching.
+     */
+    fun newLibraryItem(id: String, type: String, name: String, poster: String?, nowIso: String): JsonObject =
+        buildJsonObject {
+            put("_id", id)
+            put("name", name)
+            put("type", type)
+            if (poster != null) put("poster", poster) else put("poster", JsonNull)
+            put("posterShape", "poster")
+            put("removed", true)
+            put("temp", id != CloudSync.ITEM_ID)
+            put("_ctime", nowIso)
+            put("_mtime", nowIso)
+            putJsonObject("state") {
+                put("lastWatched", nowIso)
+                put("timeWatched", 0)
+                put("timeOffset", 0)
+                put("overallTimeWatched", 0)
+                put("timesWatched", 0)
+                put("flaggedWatched", 0)
+                put("duration", 0)
+                put("video_id", JsonNull)
+                put("watched", JsonNull)
+                put("noNotif", false)
+            }
+            putJsonObject("behaviorHints") {
+                put("defaultVideoId", JsonNull)
+                put("featuredVideoId", JsonNull)
+                put("hasScheduledVideos", false)
+            }
+        }
+
+    @Volatile private var lastPull = 0L
+
+    /**
+     * Downloads your Stremio library again so this TV picks up where another
+     * TV left off (and gets its ratings / Watch later). At most every 30s.
+     */
+    fun pullLibrary(force: Boolean = false) {
+        val key = prefs.authKey ?: return
+        val now = System.currentTimeMillis()
+        if (!force && now - lastPull < 30_000) return
+        lastPull = now
+        scope.launch {
+            runCatching { StremioApi.library(key).map(::LibItem) }
+                .onSuccess { lib ->
+                    library.value = lib
+                    WatchStore.setStremioWatched(lib)
+                    CloudSync.pull(lib)
+                    putHomeRow(SLOT_CONTINUE, continueWatching())
+                }
+                .onFailure { Log.w(TAG, "library pull failed", it) }
+        }
+    }
+
+    /**
+     * Writes your place in a title to Stremio, so any TV (or Stremio itself)
+     * can resume from it. Titles not in your library get a hidden entry, the
+     * way Stremio does it. After an episode ends, the next one is saved as
+     * "up next" so the other TVs offer it too.
+     */
+    private suspend fun syncToStremio(p: Progress, finished: Boolean, nextVideoId: String?) {
         val key = prefs.authKey ?: return
         if (!prefs.syncProgress) return
-        val item = library.value.firstOrNull { it.id == p.id } ?: return
-        val now = Dates.iso(System.currentTimeMillis())
+        val nowMs = System.currentTimeMillis()
+        val now = Dates.iso(nowMs)
+        val item = library.value.firstOrNull { it.id == p.id }
+            ?: LibItem(newLibraryItem(p.id, p.type, p.name, p.poster, now))
         val state = item.raw.obj("state")?.toMutableMap() ?: return
-        state["timeOffset"] = JsonPrimitive(if (finished) 0 else p.position)
-        state["duration"] = JsonPrimitive(p.duration)
-        state["video_id"] = JsonPrimitive(p.videoId)
+        val upNext = finished && nextVideoId != null
+        state["timeOffset"] = JsonPrimitive(
+            when {
+                upNext -> 1                 // next episode, from the start
+                finished -> 0
+                else -> p.position
+            },
+        )
+        state["duration"] = JsonPrimitive(if (upNext) 0 else p.duration)
+        state["video_id"] = JsonPrimitive(if (upNext) nextVideoId else p.videoId)
         state["lastWatched"] = JsonPrimitive(now)
-        if (finished) state["timesWatched"] = JsonPrimitive((state.let { JsonObject(it) }.long("timesWatched") ?: 0) + 1)
+        if (finished) {
+            state["timesWatched"] = JsonPrimitive((JsonObject(state).long("timesWatched") ?: 0) + 1)
+            if (p.type == "movie") state["flaggedWatched"] = JsonPrimitive(1)
+        }
         val updated = item.raw.toMutableMap()
         updated["state"] = JsonObject(state)
         updated["_mtime"] = JsonPrimitive(now)
         val newItem = JsonObject(updated)
         runCatching { StremioApi.putLibrary(key, listOf(newItem)) }
-            .onSuccess { library.value = library.value.map { if (it.id == p.id) LibItem(newItem) else it } }
+            .onSuccess { library.value = library.value.filter { it.id != p.id } + LibItem(newItem) }
             .onFailure { Log.w(TAG, "sync failed", it) }
     }
 }

@@ -64,20 +64,52 @@ object WatchStore {
     var version by mutableIntStateOf(0)
         private set
 
+    /** When this TV's ratings / watched / Watch later last changed (for syncing between TVs). */
+    var changedAt: Long = 0
+        private set
+
+    /** Called after every local change, so the change can be sent to your other TVs. */
+    var onChanged: (() -> Unit)? = null
+
     fun init(context: Context) {
         sp = context.getSharedPreferences("marquee", Context.MODE_PRIVATE)
         data = runCatching {
             Http.json.decodeFromString(WatchData.serializer(), sp.getString(KEY, null) ?: "{}")
         }.getOrDefault(WatchData())
+        changedAt = sp.getLong("watchDataChangedAt", 0L)
     }
 
     private fun update(change: (WatchData) -> WatchData) {
         synchronized(this) {
             data = change(data)
-            sp.edit().putString(KEY, Http.json.encodeToString(WatchData.serializer(), data)).apply()
-            watchedMemo.clear()
+            changedAt = System.currentTimeMillis()
+            save()
         }
         version++
+        onChanged?.invoke()
+    }
+
+    private fun save() {
+        sp.edit()
+            .putString(KEY, Http.json.encodeToString(WatchData.serializer(), data))
+            .putLong("watchDataChangedAt", changedAt)
+            .apply()
+        watchedMemo.clear()
+    }
+
+    /** Everything above as JSON, for sending to your other TVs. */
+    fun exportJson(): String = synchronized(this) { Http.json.encodeToString(WatchData.serializer(), data) }
+
+    /** Takes another TV's newer copy. Returns false if it couldn't be read. */
+    fun importJson(json: String, changedOn: Long): Boolean {
+        val incoming = runCatching { Http.json.decodeFromString(WatchData.serializer(), json) }.getOrNull() ?: return false
+        synchronized(this) {
+            data = incoming
+            changedAt = changedOn
+            save()
+        }
+        version++
+        return true
     }
 
     /** Movies Stremio itself has as watched (from your library). */

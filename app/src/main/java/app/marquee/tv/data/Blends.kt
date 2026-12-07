@@ -121,9 +121,9 @@ object Blends {
                 val items = runCatching { load(b, tmdbKey) }.getOrDefault(emptyList())
                     .filter { it.id !in exclude }
                     .distinctBy { it.id }
-                    .take(45)
+                    .take(80)
                     .shuffled(Random(day + b.id.hashCode()))     // fresh order every day
-                val row = if (items.size >= 8) HomeRow("blend/${b.id}", b.name, items.take(30).map { RowItem(it) }) else null
+                val row = if (items.size >= 8) HomeRow("blend/${b.id}", b.name, items.take(70).map { RowItem(it) }) else null
                 Repo.putHomeRow(Repo.SLOT_BLENDS + i, row)
             }
         }
