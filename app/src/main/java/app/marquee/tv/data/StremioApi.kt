@@ -5,6 +5,7 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -59,6 +60,17 @@ object StremioApi {
             put("all", true)
         })
         return (r as? JsonArray)?.mapNotNull { it as? JsonObject }.orEmpty()
+    }
+
+    /** One library entry, or null if the account doesn't have it. */
+    suspend fun libraryItem(authKey: String, id: String): JsonObject? {
+        val r = call("datastoreGet", buildJsonObject {
+            put("authKey", authKey)
+            put("collection", "libraryItem")
+            put("ids", buildJsonArray { add(JsonPrimitive(id)) })
+            put("all", false)
+        })
+        return (r as? JsonArray)?.mapNotNull { it as? JsonObject }?.firstOrNull { it.str("_id") == id }
     }
 
     suspend fun putLibrary(authKey: String, items: List<JsonObject>) {
