@@ -80,6 +80,11 @@ class Prefs(context: Context) {
         get() = sp.getBoolean("subBg", false)
         set(v) = sp.edit().putBoolean("subBg", v).apply()
 
+    /** Best resolution this TV should prefer (1080 or 720), or 0 for no limit. Kept per TV. */
+    var maxHeight: Int
+        get() = sp.getInt("maxHeight", 0)
+        set(v) = sp.edit().putInt("maxHeight", v).apply()
+
     /** Test links when the streams panel opens. */
     var checkStreams: Boolean
         get() = sp.getBoolean("checkStreams", true)

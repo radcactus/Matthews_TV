@@ -70,6 +70,7 @@ private class Entry(val key: String, val addon: Addon, val addonIndex: Int, val 
     val quality = StreamQuality.parse(stream)
     val decodable = DeviceCaps.canDecode(quality.codec)
     val rank = StreamRank.qualityKey(quality, decodable)
+    val overLimit = StreamRank.overLimit(quality)
 }
 
 /**
@@ -224,6 +225,7 @@ fun StreamsPanel(target: PlayTarget, onDismiss: () -> Unit) {
                             addonName = e.addon.name,
                             quality = e.quality,
                             decodable = e.decodable,
+                            overLimit = e.overLimit,
                             health = health[e.healthKey] ?: Health.Checking,
                             modifier = Modifier
                                 .focusRequester(req)
@@ -305,6 +307,7 @@ private fun StreamRow(
     addonName: String,
     quality: Quality,
     decodable: Boolean,
+    overLimit: Boolean,
     health: Health,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
@@ -359,6 +362,14 @@ private fun StreamRow(
             if (!decodable) {
                 Text(
                     "This TV has no hardware ${quality.codec.label} decoder, may stutter or not play",
+                    fontSize = 12.sp,
+                    color = Accent,
+                    modifier = Modifier.padding(top = 2.dp),
+                )
+            }
+            if (overLimit) {
+                Text(
+                    "Above this TV's quality limit",
                     fontSize = 12.sp,
                     color = Accent,
                     modifier = Modifier.padding(top = 2.dp),

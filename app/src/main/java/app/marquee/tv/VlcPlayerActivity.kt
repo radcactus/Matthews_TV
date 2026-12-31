@@ -123,6 +123,7 @@ class VlcPlayerActivity : ComponentActivity() {
     private var scrubJob: Job? = null
     private var pausedAt = 0L
     private var lastTickAt = 0L
+    private var lastBufferLevel = -1f
     private var stallTries = 0
     private var recovering by mutableStateOf(false)
     private var resumeAfterScrub = false
@@ -237,6 +238,8 @@ class VlcPlayerActivity : ComponentActivity() {
 
         // Watchdog: if the picture stops moving for 10s while it should be
         // playing, reconnect at the same spot, then rebuild the player if needed.
+        // A buffer that is still filling counts as progress (see Event.Buffering):
+        // reconnecting then would throw away what a slow connection just loaded.
         lifecycleScope.launch {
             while (isActive) {
                 delay(2_000)
@@ -303,7 +306,8 @@ class VlcPlayerActivity : ComponentActivity() {
 
         val media = Media(libVlc, Uri.parse(url)).apply {
             setHWDecoderEnabled(true, false)
-            addOption(":network-caching=2000")
+            addOption(":network-caching=$NETWORK_CACHE_MS")
+            addOption(":prefetch-buffer-size=${readAheadKb()}")
             addOption(":audio-language=en,eng,english")     // English audio by default
             if (startMs > 0) addOption(":start-time=${startMs / 1000.0}")
             headers.forEach { (k, v) ->
@@ -343,7 +347,15 @@ class VlcPlayerActivity : ComponentActivity() {
                     onTick(position)
                 }
                 MediaPlayer.Event.LengthChanged -> length = e.lengthChanged
-                MediaPlayer.Event.Buffering -> buffering = e.buffering
+                MediaPlayer.Event.Buffering -> {
+                    buffering = e.buffering
+                    if (e.buffering != lastBufferLevel) {
+                        // Data is still arriving, just slowly: not a stall.
+                        lastBufferLevel = e.buffering
+                        lastTickAt = android.os.SystemClock.uptimeMillis()
+                        recovering = false
+                    }
+                }
                 MediaPlayer.Event.ESAdded, MediaPlayer.Event.ESDeleted -> onTracksChanged()
                 MediaPlayer.Event.EndReached -> {
                     if (nextTarget != null && autoplay && !nextUpDismissed) {
@@ -356,6 +368,17 @@ class VlcPlayerActivity : ComponentActivity() {
                 MediaPlayer.Event.EncounteredError -> onPlaybackError()
             }
         }
+    }
+
+    /**
+     * How much of the file VLC downloads ahead in the background, in KB. This
+     * rides out Wi-Fi dips without making the video start later. Smaller on
+     * TVs with little memory.
+     */
+    private fun readAheadKb(): Int {
+        val info = android.app.ActivityManager.MemoryInfo()
+        (getSystemService(Context.ACTIVITY_SERVICE) as android.app.ActivityManager).getMemoryInfo(info)
+        return if (info.totalMem < 1_600_000_000L) 32 * 1024 else 64 * 1024
     }
 
     override fun onStart() {
@@ -1584,6 +1607,8 @@ class VlcPlayerActivity : ComponentActivity() {
     companion object {
         private val SPEEDS = intArrayOf(2, 4, 8, 16, 32, 64)
         private const val COUNTDOWN_SECONDS = 15
+        /** Video VLC loads before it starts, and refills after a gap. Higher rides out slow Wi-Fi but starts and skips slower. */
+        private const val NETWORK_CACHE_MS = 5_000
 
         /** Name to (bass, voices, treble) in dB. */
         private val EQ_PRESETS = listOf(

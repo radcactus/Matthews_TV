@@ -49,6 +49,7 @@ fun SettingsScreen(onSignIn: () -> Unit) {
     val installedPlayers = remember { ExternalPlayer.installed(ctx) }
     var check by remember { mutableStateOf(prefs.checkStreams) }
     var probeUncached by remember { mutableStateOf(prefs.probeUncached) }
+    var maxHeight by remember { mutableStateOf(prefs.maxHeight) }
     var hidden by remember { mutableStateOf(prefs.hiddenCatalogs) }
     var saved by remember { mutableStateOf<String?>(null) }
     val catalogs = remember(addons) { Repo.catalogsForSettings() }
@@ -107,6 +108,16 @@ fun SettingsScreen(onSignIn: () -> Unit) {
                 desc = "Off by default: testing an uncached link makes your debrid service start downloading it.",
                 on = probeUncached,
             ) { probeUncached = !probeUncached; prefs.probeUncached = probeUncached }
+        }
+        item {
+            Note("Quality limit for this TV. If this TV buffers, choose 1080p or 720p: links above the limit move down the list, very large Remux files come after smaller ones, and autoplay follows the same order. Nothing is hidden, and your other TVs aren't affected.")
+        }
+        item {
+            PillRow {
+                listOf(0 to "No limit", 1080 to "1080p", 720 to "720p").forEach { (h, label) ->
+                    Pill(label, maxHeight == h, { maxHeight = h; prefs.maxHeight = h })
+                }
+            }
         }
         item {
             Toggle(
