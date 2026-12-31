@@ -125,6 +125,7 @@ object Repo {
         prefs.email = null
         prefs.addonsJson = null
         WatchNext.clearAll()
+        WatchStore.forgetSync()
         signedIn.value = false
         library.value = emptyList()
         homeSlots.clear()
@@ -324,7 +325,6 @@ object Repo {
         putHomeRow(SLOT_CONTINUE, continueWatching())
         putHomeRow(SLOT_LATER, watchLater())
         putHomeRow(SLOT_WATCHED, watchAgain())
-        putHomeRow(SLOT_LATER, watchLater())
         scope.launch { runCatching { Recommender.build() }.onFailure { Log.w(TAG, "recs failed", it) } }
     }
 
@@ -364,6 +364,7 @@ object Repo {
         }
         jobs += launch { runCatching { Recommender.build() }.onFailure { Log.w(TAG, "recs failed", it) } }
         jobs += launch { runCatching { Seasonal.build() }.onFailure { Log.w(TAG, "seasonal failed", it) } }
+        putHomeRow(SLOT_LATER, watchLater())
         putHomeRow(SLOT_WATCHED, watchAgain())
 
         val lib = library.value.filter { it.inLibrary }.sortedByDescending { it.mtime }.take(ROW_SIZE)
@@ -401,13 +402,17 @@ object Repo {
     )
 
     private fun watches(): List<Watch> {
-        val fromLib = library.value.filter { it.timeOffset > 0 && (!it.removed || it.temp) }.map {
-            Watch(it.id, it.type, it.name, it.poster, it.videoId, it.timeOffset, it.duration, it.lastWatched, false, false, null)
+        val fromLib = library.value.filter { if (it.timeOffset > 0) !it.removed || it.temp else it.lastWatched > 0 }.map {
+            // An offset of 1 ms is how Stremio (and syncToStremio) says "next episode,
+            // from the start"; 0 means it was finished, maybe on another TV.
+            val upNext = it.timeOffset == 1L && it.type != "movie" && it.videoId != null
+            Watch(it.id, it.type, it.name, it.poster, it.videoId, it.timeOffset, it.duration, it.lastWatched, upNext, it.timeOffset <= 0, null)
         }
         val local = progress.value.values.map {
             Watch(it.id, it.type, it.name, it.poster, it.videoId, it.position, it.duration, it.updatedAt, it.upNext, it.done, it.label)
         }
-        return (fromLib + local).groupBy { it.id }.values.map { it.maxBy { w -> w.updated } }
+        // Local first: it wins a tie, and knows the episode label.
+        return (local + fromLib).groupBy { it.id }.values.map { it.maxBy { w -> w.updated } }
     }
 
     fun continueWatching(): HomeRow {
@@ -466,10 +471,11 @@ object Repo {
         if (finished) {
             WatchStore.markFinished(p.id, p.type, p.videoId, p.name, p.poster)
             putHomeRow(SLOT_WATCHED, watchAgain())
+            putHomeRow(SLOT_LATER, watchLater())      // finished titles drop off it
         }
         putHomeRow(SLOT_CONTINUE, continueWatching())
         WatchNext.update(map[p.id]!!)
-        if (sync) scope.launch { syncToStremio(p, finished, nextVideoId) }
+        if (sync) scope.launch { syncToStremio(p, finished, nextVideoId, now) }
     }
 
     /**
@@ -507,6 +513,24 @@ object Repo {
             }
         }
 
+    /** "Mark as not watched": clears our own mark and, for movies, Stremio's. */
+    fun markUnwatched(id: String) {
+        WatchStore.markUnwatched(id)
+        refreshPersonalRows()
+        val key = prefs.authKey ?: return
+        if (!prefs.syncProgress) return
+        val item = library.value.firstOrNull { it.id == id && it.type == "movie" } ?: return
+        if (item.timesWatched <= 0 && !item.flaggedWatched) return
+        val state = JsonObject(
+            item.raw.obj("state").orEmpty() + mapOf("timesWatched" to JsonPrimitive(0), "flaggedWatched" to JsonPrimitive(0)),
+        )
+        val newItem = JsonObject(item.raw + mapOf("state" to state, "_mtime" to JsonPrimitive(Dates.iso(System.currentTimeMillis()))))
+        library.value = library.value.map { if (it.id == id) LibItem(newItem) else it }
+        scope.launch {
+            runCatching { StremioApi.putLibrary(key, listOf(newItem)) }.onFailure { Log.w(TAG, "unwatch failed", it) }
+        }
+    }
+
     @Volatile private var lastPull = 0L
 
     /**
@@ -536,10 +560,9 @@ object Repo {
      * way Stremio does it. After an episode ends, the next one is saved as
      * "up next" so the other TVs offer it too.
      */
-    private suspend fun syncToStremio(p: Progress, finished: Boolean, nextVideoId: String?) {
+    private suspend fun syncToStremio(p: Progress, finished: Boolean, nextVideoId: String?, nowMs: Long) {
         val key = prefs.authKey ?: return
         if (!prefs.syncProgress) return
-        val nowMs = System.currentTimeMillis()
         val now = Dates.iso(nowMs)
         val item = library.value.firstOrNull { it.id == p.id }
             ?: LibItem(newLibraryItem(p.id, p.type, p.name, p.poster, now))
@@ -562,6 +585,9 @@ object Repo {
         val updated = item.raw.toMutableMap()
         updated["state"] = JsonObject(state)
         updated["_mtime"] = JsonPrimitive(now)
+        // Like Stremio: watching something you'd removed from the library makes it
+        // a hidden entry again. Otherwise the other TVs skip it as removed.
+        if (item.removed) updated["temp"] = JsonPrimitive(true)
         val newItem = JsonObject(updated)
         runCatching { StremioApi.putLibrary(key, listOf(newItem)) }
             .onSuccess { library.value = library.value.filter { it.id != p.id } + LibItem(newItem) }
