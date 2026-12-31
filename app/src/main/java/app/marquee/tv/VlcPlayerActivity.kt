@@ -642,7 +642,7 @@ class VlcPlayerActivity : ComponentActivity() {
         }?.let { return it.timeOffset }
         val last = chapters.lastOrNull()
         // Chapters every 5 or 10 minutes say nothing about where the credits are.
-        val gaps = chapters.zipWithNext { a, b -> b.timeOffset - a.timeOffset }
+        val gaps = chapters.toList().zipWithNext { a, b -> b.timeOffset - a.timeOffset }
         val even = gaps.isNotEmpty() && gaps.max() - gaps.min() <= gaps.average() * 0.1
         if (chapters.size >= 3 && !even && last != null && (len - last.timeOffset) in 20_000L..120_000L) {
             return last.timeOffset
