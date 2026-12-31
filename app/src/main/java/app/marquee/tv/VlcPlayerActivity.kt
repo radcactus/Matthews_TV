@@ -123,8 +123,12 @@ class VlcPlayerActivity : ComponentActivity() {
     private var scrubJob: Job? = null
     private var pausedAt = 0L
     private var lastTickAt = 0L
+    private var lastBufferLevel = -1f
     private var stallTries = 0
     private var recovering by mutableStateOf(false)
+    private var dropTries = 0          // reconnects since the stream last ended early
+    private var dropPos = 0L
+    private var dropJob: Job? = null
     private var resumeAfterScrub = false
     /** Previewing a spot (after holding left/right); OK jumps there, Back cancels. */
     private var previewMode by mutableStateOf(false)
@@ -145,6 +149,9 @@ class VlcPlayerActivity : ComponentActivity() {
     private var audioList by mutableStateOf<List<Pair<Int, String>>>(emptyList())
     private var currentAudio by mutableIntStateOf(-1)
     private var audioDefaulted = false
+    /** Audio track you picked (id, name), put back when the player is rebuilt. */
+    private var chosenAudio: Pair<Int, String>? = null
+    private var restoreAudio: Pair<Int, String>? = null
     private var eqBass by mutableIntStateOf(0)
     private var eqMid by mutableIntStateOf(0)
     private var eqTreble by mutableIntStateOf(0)
@@ -237,6 +244,8 @@ class VlcPlayerActivity : ComponentActivity() {
 
         // Watchdog: if the picture stops moving for 10s while it should be
         // playing, reconnect at the same spot, then rebuild the player if needed.
+        // A buffer that is still filling counts as progress (see Event.Buffering):
+        // reconnecting then would throw away what a slow connection just loaded.
         lifecycleScope.launch {
             while (isActive) {
                 delay(2_000)
@@ -303,7 +312,8 @@ class VlcPlayerActivity : ComponentActivity() {
 
         val media = Media(libVlc, Uri.parse(url)).apply {
             setHWDecoderEnabled(true, false)
-            addOption(":network-caching=2000")
+            addOption(":network-caching=$NETWORK_CACHE_MS")
+            addOption(":prefetch-buffer-size=${readAheadKb()}")
             addOption(":audio-language=en,eng,english")     // English audio by default
             if (startMs > 0) addOption(":start-time=${startMs / 1000.0}")
             headers.forEach { (k, v) ->
@@ -339,14 +349,26 @@ class VlcPlayerActivity : ComponentActivity() {
                     lastTickAt = android.os.SystemClock.uptimeMillis()
                     stallTries = 0
                     recovering = false
+                    if (dropTries > 0 && position > dropPos + 30_000) dropTries = 0
                     if (buffering < 100f) buffering = 100f
                     onTick(position)
                 }
                 MediaPlayer.Event.LengthChanged -> length = e.lengthChanged
-                MediaPlayer.Event.Buffering -> buffering = e.buffering
+                MediaPlayer.Event.Buffering -> {
+                    buffering = e.buffering
+                    if (e.buffering != lastBufferLevel) {
+                        // Data is still arriving, just slowly: not a stall.
+                        lastBufferLevel = e.buffering
+                        lastTickAt = android.os.SystemClock.uptimeMillis()
+                        recovering = false
+                    }
+                }
                 MediaPlayer.Event.ESAdded, MediaPlayer.Event.ESDeleted -> onTracksChanged()
                 MediaPlayer.Event.EndReached -> {
-                    if (nextTarget != null && autoplay && !nextUpDismissed) {
+                    playing = false
+                    if (endedEarly()) {
+                        onStreamDropped()
+                    } else if (nextTarget != null && autoplay && !nextUpDismissed) {
                         goToNext(ended = true)
                     } else {
                         save(finishedOverride = true)
@@ -356,6 +378,17 @@ class VlcPlayerActivity : ComponentActivity() {
                 MediaPlayer.Event.EncounteredError -> onPlaybackError()
             }
         }
+    }
+
+    /**
+     * How much of the file VLC downloads ahead in the background, in KB. This
+     * rides out Wi-Fi dips without making the video start later. Smaller on
+     * TVs with little memory.
+     */
+    private fun readAheadKb(): Int {
+        val info = android.app.ActivityManager.MemoryInfo()
+        (getSystemService(Context.ACTIVITY_SERVICE) as android.app.ActivityManager).getMemoryInfo(info)
+        return if (info.totalMem < 1_600_000_000L) 32 * 1024 else 64 * 1024
     }
 
     override fun onStart() {
@@ -391,9 +424,14 @@ class VlcPlayerActivity : ComponentActivity() {
     }
 
     /** Subtitle size/colour/background need a fresh VLC engine; restart at the same spot. */
-    private fun restartWithNewSubtitleStyle() {
-        val pos = runCatching { mp.time }.getOrDefault(position)
-        val wasPlaying = mp.isPlaying
+    private fun restartWithNewSubtitleStyle() = rebuildPlayer(currentPos(), mp.isPlaying)
+
+    /** Where playback is; VLC reports nothing useful once a stream has ended, so fall back to the last tick. */
+    private fun currentPos(): Long = runCatching { mp.time }.getOrDefault(0L).takeIf { it > 0 } ?: position
+
+    private fun rebuildPlayer(pos: Long, wasPlaying: Boolean) {
+        lastTickAt = android.os.SystemClock.uptimeMillis()     // give it time to connect before the watchdog looks
+        restoreAudio = chosenAudio
         restoreSub = selectedSub
         releasePlayer()
         slaveTracks.clear()
@@ -406,8 +444,34 @@ class VlcPlayerActivity : ComponentActivity() {
         if (!wasPlaying) lifecycleScope.launch { delay(800); if (mp.isPlaying) mp.pause() }
     }
 
+    /**
+     * VLC reports a lost connection the same way as the end of the file.
+     * Before the 92% mark (where a title counts as finished) it's a dropout.
+     */
+    private fun endedEarly() = length > 0 && !switching && position < length * 0.92
+
+    /** The stream cut out: reconnect at the same spot a few times, then leave with your place saved. */
+    private fun onStreamDropped() {
+        if (dropJob?.isActive == true) return      // already about to reconnect
+        if (dropTries == 0) dropPos = position
+        if (dropTries >= 3) {
+            position = dropPos
+            save()
+            Toast.makeText(this, "The connection dropped. Your place is saved.", Toast.LENGTH_LONG).show()
+            finish()
+            return
+        }
+        dropTries++
+        recovering = true
+        dropJob = lifecycleScope.launch {
+            delay(3_000L * dropTries)
+            if (!isFinishing) rebuildPlayer(dropPos, wasPlaying = true)
+        }
+    }
+
     private fun onPlaybackError() {
         if (handedOff) return
+        if (dropTries > 0) return onStreamDropped()      // still offline: keep trying
         handedOff = true
         // If VLC couldn't even start, give the other built-in engine one try.
         if (!everPlayed && !intent.getBooleanExtra(EXTRA_IS_FALLBACK, false)) {
@@ -424,8 +488,8 @@ class VlcPlayerActivity : ComponentActivity() {
     private fun save(sync: Boolean = true, finishedOverride: Boolean = false) {
         if (handedOff || !::mp.isInitialized) return
         if (switching && !finishedOverride) return     // moving on to the next episode
-        val pos = runCatching { mp.time }.getOrDefault(position)
-        val dur = runCatching { mp.length }.getOrDefault(length)
+        val pos = currentPos()
+        val dur = runCatching { mp.length }.getOrDefault(0L).takeIf { it > 0 } ?: length
         if (dur <= 0 && !finishedOverride) return
         if (pos < 5_000 && !finishedOverride) return
         val finished = finishedOverride || pos.toFloat() / dur >= 0.92f
@@ -455,6 +519,13 @@ class VlcPlayerActivity : ComponentActivity() {
         embeddedSubs = spu.filter { it.id !in slaveTracks.values }.map { it.id to it.name.orEmpty() }
         audioList = runCatching { mp.audioTracks }.getOrNull()?.filter { it.id != -1 }?.map { it.id to it.name.orEmpty() }.orEmpty()
         currentAudio = runCatching { mp.audioTrack }.getOrDefault(-1)
+        restoreAudio?.let { want ->
+            (audioList.firstOrNull { it == want } ?: audioList.firstOrNull { it.second == want.second })?.let {
+                restoreAudio = null
+                mp.setAudioTrack(it.first)
+                currentAudio = it.first
+            }
+        }
         // Default to English audio when the file has it and something else was picked.
         if (!audioDefaulted && audioList.isNotEmpty()) {
             audioDefaulted = true
@@ -579,8 +650,9 @@ class VlcPlayerActivity : ComponentActivity() {
 
     /**
      * When the credits start. Uses the file's chapter markers when there's a
-     * "Credits"/"Ending"/"Outro" chapter (or a short final chapter); otherwise
-     * the last 3% of the episode, between 30 and 90 seconds.
+     * "Credits"/"Ending"/"Outro" chapter near the end (or a final chapter of
+     * at most 2 minutes, unless chapters are just evenly spaced); otherwise the
+     * last 3% of the episode, between 30 and 90 seconds.
      */
     private fun computeCreditsStart(): Long {
         val len = length
@@ -589,10 +661,13 @@ class VlcPlayerActivity : ComponentActivity() {
         val creditWords = listOf("credit", "ending", "outro", "end title", "closing")
         chapters.firstOrNull { c ->
             val n = c.name.orEmpty().lowercase()
-            c.timeOffset > len / 2 && (creditWords.any { n.contains(it) } || n == "ed")
+            c.timeOffset > len * 0.8 && (creditWords.any { n.contains(it) } || n == "ed")
         }?.let { return it.timeOffset }
         val last = chapters.lastOrNull()
-        if (chapters.size >= 3 && last != null && last.timeOffset > len * 0.85 && (len - last.timeOffset) in 20_000L..480_000L) {
+        // Chapters every 5 or 10 minutes say nothing about where the credits are.
+        val gaps = chapters.toList().zipWithNext { a, b -> b.timeOffset - a.timeOffset }
+        val even = gaps.isNotEmpty() && gaps.max() - gaps.min() <= gaps.average() * 0.1
+        if (chapters.size >= 3 && !even && last != null && (len - last.timeOffset) in 20_000L..120_000L) {
             return last.timeOffset
         }
         return len - (len * 0.03).toLong().coerceIn(30_000L, 90_000L)
@@ -1562,7 +1637,7 @@ class VlcPlayerActivity : ComponentActivity() {
                             text = (if (id == current) "✓  " else "") + name.ifBlank { "Track $id" },
                             selected = id == current,
                             accent = id == current,
-                            onClick = { mp.setAudioTrack(id); current = id },
+                            onClick = { mp.setAudioTrack(id); current = id; currentAudio = id; chosenAudio = id to name },
                             modifier = if (id == current || (current == -1 && tracks.firstOrNull()?.first == id)) {
                                 Modifier.focusRequester(first)
                             } else Modifier,
@@ -1584,6 +1659,8 @@ class VlcPlayerActivity : ComponentActivity() {
     companion object {
         private val SPEEDS = intArrayOf(2, 4, 8, 16, 32, 64)
         private const val COUNTDOWN_SECONDS = 15
+        /** Video VLC loads before it starts, and refills after a gap. Higher rides out slow Wi-Fi but starts and skips slower. */
+        private const val NETWORK_CACHE_MS = 5_000
 
         /** Name to (bass, voices, treble) in dB. */
         private val EQ_PRESETS = listOf(

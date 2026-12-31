@@ -181,6 +181,10 @@ app/src/main/java/app/marquee/tv/
 
   Links still being checked rank with the working ones, so quality, not check
   timing, decides the order.
+- **Quality limit** (Settings → Playback, separate on each TV; off by
+  default): with 1080p or 720p chosen, links above it move below the ones
+  within it, and Remuxes go last within their resolution. Nothing is hidden.
+  Autoplay follows it too, even over staying in the same release group.
 - Each row shows a quality line, such as "2160p · HEVC · DV · WEB-DL".
 - **Long-press a stream:** choose a player for that one stream.
 
@@ -221,7 +225,10 @@ app/src/main/java/app/marquee/tv/
   - Resuming after a pause of more than 15s reconnects at the same spot. This
     fixed a freeze about a minute after a pause.
   - A watchdog reconnects, then rebuilds the player, if the picture stops for
-    10s.
+    10s. It waits while the buffer is still filling, so a slow connection
+    doesn't lose what it has loaded.
+  - VLC buffers 5s of video and downloads up to 64 MB ahead (32 MB on TVs
+    with little memory).
 - **Backup engine:** if VLC can't start a file, ExoPlayer tries, and vice
   versa. External apps (VLC app, MX, Just Player) are opt-in only; the owner
   wants everything inside the app.
@@ -235,7 +242,9 @@ app/src/main/java/app/marquee/tv/
   title, so you can stop on one TV and resume on another.
 - **Ratings, watched marks and Watch later:** synced through one hidden
   library entry, `_id: "matthewstv:sync"` (type "other", removed). Its name
-  field holds gzip+base64 JSON. Whole-document last-writer-wins.
+  field holds gzip+base64 JSON. Changes are merged item by item
+  (three-way, against the copy the TV last saw), so TVs don't overwrite each
+  other; for the same title, the later upload wins.
 
 ### Other
 - **Search:** Clear button. Results are kept when you come back from a title.
@@ -250,7 +259,7 @@ app/src/main/java/app/marquee/tv/
   - Persistent TMDB↔IMDb id cache and holiday-title cache.
 - **Settings:** Stremio sign-in/out, TMDB key (optional, strongly
   recommended), streaming server URL (for torrent streams), player choice,
-  autoplay, link checking, uncached-link testing, Home rows on/off.
+  autoplay, link checking, uncached-link testing, quality limit, Home rows on/off.
 
 ## 6. The owner's preferences (keep these)
 
@@ -279,8 +288,9 @@ app/src/main/java/app/marquee/tv/
 
 - **Cross-TV sync is new:** progress, ratings and Watch later syncing was
   added December 6 and needs real testing across all three TVs.
-  - The first sync makes the most recently changed TV's ratings/Watch later
-    the shared copy.
+  - The first sync after the item-by-item merge was added combines all TVs'
+    ratings and Watch later lists. A title removed on one TV just before that
+    may come back once. Update every TV: older builds still overwrite.
   - Progress from before that update didn't carry over.
 - **Freeze-after-pause fix and watchdog:** need confirmation on real streams.
 - **Picture-size fix:** HDR and DTS should be confirmed on the TVs.
@@ -311,9 +321,6 @@ trigger a build.
 
 ## 9. Ideas not done yet
 
-- Ratings and Watch later merging per item (instead of whole-document
-  last-writer-wins), so two TVs changing things at once can't overwrite each
-  other.
 - Picking the right Stremio streaming server automatically for torrent
   streams.
 - A "Next episode" link choice remembered per show (beyond release-group

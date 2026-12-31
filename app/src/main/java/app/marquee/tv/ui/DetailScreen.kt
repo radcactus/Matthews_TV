@@ -334,8 +334,7 @@ fun DetailScreen(seed: MetaPreview, onOpen: (MetaPreview) -> Unit) {
                     rateClosed++
                 },
                 onUnwatch = {
-                    WatchStore.markUnwatched(id)
-                    Repo.refreshPersonalRows()
+                    Repo.markUnwatched(id)
                     rating = false
                     rateClosed++
                 },

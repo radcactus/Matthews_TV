@@ -15,13 +15,26 @@ object StreamRank {
      * Sort key, lower is better: codecs this TV can decode, then not a camera
      * recording, then resolution (2160p > 1080p > 720p…), then compression
      * within that resolution (AV1 > HEVC > VP9 > H.264 > older), then source.
+     *
+     * With a quality limit on this TV ([maxHeight] > 0), links above it go
+     * below the ones within it, closest to the limit first. Remuxes, the
+     * largest files, then go last within their resolution.
      */
-    fun qualityKey(q: Quality, decodable: Boolean): Long =
-        (if (decodable) 0L else 1L) * 1_000_000_000L +
+    fun qualityKey(q: Quality, decodable: Boolean, maxHeight: Int = Repo.prefs.maxHeight): Long {
+        val h = q.height.coerceIn(0, 9_999)
+        val over = overLimit(q, maxHeight)
+        return (if (decodable) 0L else 1L) * 1_000_000_000L +
             (if (q.source == Source.CAM) 1L else 0L) * 100_000_000L +
-            (10_000L - q.height.coerceIn(0, 9_999)) * 1_000L +
+            (if (over) 1L else 0L) * 20_000_000L +
+            (if (over) h else 10_000 - h) * 1_000L +
+            (if (maxHeight > 0 && q.source == Source.REMUX) 1L else 0L) * 100L +
             q.codec.rank * 10L +
             q.source.rank
+    }
+
+    /** Whether a stream is above the quality limit set on this TV. */
+    fun overLimit(q: Quality, maxHeight: Int = Repo.prefs.maxHeight): Boolean =
+        maxHeight > 0 && q.height > maxHeight
 
     fun qualityKey(s: Stream): Long {
         val q = StreamQuality.parse(s)
@@ -53,6 +66,7 @@ object StreamRank {
                 .filter { c -> StreamChecker.quick(c.stream).let { it !is Health.Broken && it != Health.Uncached } }
                 .sortedWith(compareBy<Candidate>({ it.key }, { it.addonIndex }, { it.position }))
             val sameGroup = bingeGroup?.let { g -> playable.filter { it.stream.behaviorHints?.bingeGroup == g } }.orEmpty()
+                .filter { !overLimit(StreamQuality.parse(it.stream)) }     // the TV's limit beats staying in the group
 
             for (group in listOf(sameGroup, playable)) {
                 if (group.isEmpty()) continue
